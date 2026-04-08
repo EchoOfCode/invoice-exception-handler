@@ -1,3 +1,13 @@
+---
+title: Invoice Exception Handler
+emoji: 🧾
+colorFrom: blue
+colorTo: purple
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # Invoice Exception Handler — OpenEnv
 
 > An AI agent learning environment that simulates accounts payable exception handling.

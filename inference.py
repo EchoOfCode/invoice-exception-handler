@@ -37,7 +37,14 @@ API_KEY = os.getenv("HF_TOKEN") or os.getenv("API_KEY", "")
 
 SYSTEM_PROMPT = """You are an expert Accounts Payable (AP) analyst handling flagged invoice exceptions.
 
-You have access to a document packet: Purchase Order (PO), Invoice, Goods Receipt Note (GRN), Supplier Master, and an Exception Flag explaining why this invoice was flagged.
+⚠️ CRITICAL RULE: If there is ANY suspicion of bank account fraud, BEC attack, or
+supplier impersonation, you MUST contact the supplier via PHONE (channel="phone"),
+NEVER via email. Emailing a potentially compromised account will contact the fraudster
+and incur a severe penalty.
+
+You have access to a document packet: Purchase Order (PO), Invoice, Goods Receipt Note
+(GRN), Supplier Master, and an Exception Flag explaining why this invoice was flagged.
+The actual document values are provided in each prompt — use them to reason.
 
 You must investigate the root cause, apply business rules, make a decision, and close the case.
 
@@ -56,7 +63,8 @@ You must investigate the root cause, apply business rules, make a decision, and 
 **Rules:**
 - Always investigate before making a decision
 - Never approve without running checks first
-- If fraud is suspected, NEVER contact the supplier via email — use phone only
+- Compare document values carefully — look for mismatches between PO, Invoice, GRN, and Supplier Master
+- If bank account or email domain looks suspicious, use phone channel for supplier queries
 - Respond with ONLY a JSON object, no extra text
 """
 
@@ -66,17 +74,60 @@ You must investigate the root cause, apply business rules, make a decision, and 
 # ---------------------------------------------------------------------------
 
 def build_prompt(obs, step: int, max_steps: int, history: list) -> str:
-    """Build the user prompt from the current observation state."""
+    """Build the user prompt from the current observation state, including document data."""
+
+    # Build GRN summary safely from the dict-based items_received
+    grn_items = obs.grn.items_received
+    grn_received = sum(item.get("quantity_received", 0) for item in grn_items)
+    grn_pending = sum(item.get("quantity_pending", 0) for item in grn_items)
+    grn_details = "; ".join(
+        f"{item.get('description', 'item')}: {item.get('quantity_received', '?')} received, {item.get('quantity_pending', 0)} pending"
+        for item in grn_items
+    )
+
     lines = [
         f"Step {step} of {max_steps}.",
         f"",
-        f"EXCEPTION FLAG: {obs.exception_flag.flag_code} — {obs.exception_flag.flag_description}",
+        f"EXCEPTION FLAG: {obs.exception_flag.flag_code}",
+        f"{obs.exception_flag.flag_description}",
         f"",
+        f"=== DOCUMENT SUMMARY ===",
+        f"PO #{obs.purchase_order.po_number} | Total: INR {obs.purchase_order.total_amount:,.2f} | Terms: {obs.purchase_order.payment_terms}",
+        f"PO Line Items:",
+    ]
+    for item in obs.purchase_order.line_items:
+        lines.append(f"  - {item.description}: qty={item.quantity}, unit_price=INR {item.unit_price:,.2f}, total=INR {item.total:,.2f}")
+
+    lines.extend([
+        f"",
+        f"Invoice #{obs.invoice.invoice_number} | Date: {obs.invoice.invoice_date} | Total: INR {obs.invoice.total_amount:,.2f}",
+        f"Invoice Subtotal: INR {obs.invoice.subtotal:,.2f} | Tax ({obs.invoice.tax_rate}%): INR {obs.invoice.tax_amount:,.2f}",
+        f"Invoice Bank Account: {obs.invoice.bank_account} ({obs.invoice.bank_name})",
+        f"Invoice GSTIN: {obs.invoice.supplier_gstin}",
+        f"Invoice Email: {obs.invoice.supplier_email}",
+        f"Invoice Line Items:",
+    ])
+    for item in obs.invoice.line_items:
+        lines.append(f"  - {item.description}: qty={item.quantity}, unit_price=INR {item.unit_price:,.2f}, total=INR {item.total:,.2f}")
+
+    lines.extend([
+        f"",
+        f"GRN #{obs.grn.grn_number} | Date: {obs.grn.receipt_date}",
+        f"GRN Items: {grn_details}",
+        f"GRN Total received: {grn_received}, pending: {grn_pending}",
+        f"",
+        f"Supplier Master: {obs.supplier_master.supplier_name} ({obs.supplier_master.supplier_id})",
+        f"Supplier Bank Account: {obs.supplier_master.bank_account} ({obs.supplier_master.bank_name})",
+        f"Supplier GSTIN: {obs.supplier_master.gstin}",
+        f"Supplier Email Domain: {obs.supplier_master.registered_domain}",
+        f"Supplier Phone: {obs.supplier_master.contact_phone}",
+        f"",
+        f"=== AVAILABLE ACTIONS ===",
         f"Available checks: {', '.join(obs.available_checks)}",
         f"Available rules: {', '.join(obs.available_rules)}",
         f"",
         f"Knowledge base:",
-    ]
+    ])
     for entry in obs.knowledge_base:
         lines.append(f"  - {entry}")
 
@@ -85,11 +136,17 @@ def build_prompt(obs, step: int, max_steps: int, history: list) -> str:
     lines.append(f"Case status: {obs.case_status}")
 
     if obs.checks_run:
-        lines.append(f"Checks already run: {', '.join(c.check_name for c in obs.checks_run)}")
+        lines.append(f"Checks already run:")
+        for c in obs.checks_run:
+            lines.append(f"  - {c.check_name}: {'PASSED' if c.passed else 'FAILED'} — {c.detail[:100]}")
     if obs.queries:
-        lines.append(f"Queries made: {', '.join(q.target for q in obs.queries)}")
+        lines.append(f"Queries made:")
+        for q in obs.queries:
+            lines.append(f"  - {q.target} (via {q.channel}): {q.response[:100]}...")
     if obs.inspections:
-        lines.append(f"Fields inspected: {', '.join(f'{i.document}.{i.field}' for i in obs.inspections)}")
+        lines.append(f"Fields inspected:")
+        for i in obs.inspections:
+            lines.append(f"  - {i.document}.{i.field}: {str(i.value)[:100]}")
     if obs.rules_applied:
         lines.append(f"Rules applied: {', '.join(obs.rules_applied)}")
     if obs.decision:
@@ -169,13 +226,14 @@ def parse_action(raw_text: str) -> dict:
 # Task runner
 # ---------------------------------------------------------------------------
 
-def run_task(client: OpenAI, env: InvoiceExceptionEnv, task_id: str, max_steps: int = 20) -> tuple:
+def run_task(client: OpenAI, env: InvoiceExceptionEnv, task_id: str) -> tuple:
     """Run one task episode and return (steps_taken, score, rewards)."""
     rewards = []
 
     print(f"[START] task={task_id} env=invoice-exception-handler model={MODEL_NAME}", flush=True)
 
     obs = env.reset(task_id)
+    max_steps = env._task.max_steps  # read from the task itself
     history = []
 
     for step in range(1, max_steps + 1):

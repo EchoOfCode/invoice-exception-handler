@@ -7,6 +7,7 @@ interactive Gradio UI (for judges and exploration) on port 7860.
 from __future__ import annotations
 
 import json
+import threading
 from typing import Any, Dict, Optional
 
 import gradio as gr
@@ -21,6 +22,7 @@ from env import InvoiceExceptionEnv, Action, ActionType, ALL_TASKS
 # ---------------------------------------------------------------------------
 
 env = InvoiceExceptionEnv(seed=42)
+env_lock = threading.Lock()
 
 # ---------------------------------------------------------------------------
 # FastAPI server
@@ -32,28 +34,32 @@ api = FastAPI(title="Invoice Exception Handler OpenEnv", version="1.0.0")
 @api.post("/reset")
 async def http_reset(body: dict = {}) -> JSONResponse:
     """Reset the environment. Optionally specify task_id."""
-    task_id = body.get("task_id", None)
-    obs = env.reset(task_id)
-    return JSONResponse(obs.model_dump(mode="json"))
+    with env_lock:
+        task_id = body.get("task_id", None)
+        obs = env.reset(task_id)
+        return JSONResponse(obs.model_dump(mode="json"))
 
 
 @api.post("/step")
 async def http_step(body: dict = {}) -> JSONResponse:
     """Execute one action."""
-    result = env.step(body)
-    return JSONResponse(result.model_dump(mode="json"))
+    with env_lock:
+        result = env.step(body)
+        return JSONResponse(result.model_dump(mode="json"))
 
 
 @api.get("/state")
 async def http_state() -> JSONResponse:
     """Return the current state without advancing."""
-    return JSONResponse(env.state().model_dump(mode="json"))
+    with env_lock:
+        return JSONResponse(env.state().model_dump(mode="json"))
 
 
 @api.post("/grade")
 async def http_grade() -> JSONResponse:
     """Grade the current episode."""
-    return JSONResponse(env.grade())
+    with env_lock:
+        return JSONResponse(env.grade())
 
 
 @api.get("/tasks")
@@ -181,7 +187,7 @@ def run_demo(task_name: str) -> str:
             Action.run_check("tax_calculation_verify"),
             Action.cross_check("tax_amount", "invoice", "payment_history"),
             Action.query_internal("finance", "Can you confirm the overpayment on INV-2024-819?"),
-            Action.query_supplier("Please clarify the relationship between INV-2024-891 and INV-2024-819.", "email"),
+            Action.query_supplier("Please clarify the relationship between INV-2024-891 and INV-2024-819.", "phone"),
             Action.apply_rule("partial_approval"),
             Action.apply_rule("credit_note_request"),
             Action.make_decision("partial_approve", "Duplicate detected. Tax error on original. Approve only 3,240 INR correction."),
